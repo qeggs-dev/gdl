@@ -1,0 +1,19 @@
+# 构建产物
+/dist/
+*.exe
+*.test
+*.out
+
+# 测试与临时目录（端到端测试自己建的）
+/.testtmp/
+/verifytmp/
+
+# 下载器自己的运行时文件：状态、索引、未完成的下载
+*.part
+*.idx
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

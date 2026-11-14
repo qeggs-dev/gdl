@@ -1,0 +1,13 @@
+# 行尾与二进制类型（靠工具保证，不靠人记得）
+#
+# 许可证文件对行尾敏感：转成 CRLF 后，licensee 一类工具会判成"被修改过的许可证"。
+# 这里统一按 LF 归一，仓库与工作区都是 LF。
+* text=auto eol=lf
+
+# 二进制：不要做行尾转换，也不要试图 diff
+*.exe   binary
+*.dll   binary
+*.png   binary
+*.jpg   binary
+*.gz    binary
+*.zip   binary
