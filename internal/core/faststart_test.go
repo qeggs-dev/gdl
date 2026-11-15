@@ -107,7 +107,7 @@ func TestFastStartLateMismatchDropped(t *testing.T) {
 
 	srvFast := httptest.NewServer(fast)
 	defer srvFast.Close()
-	srvBad := slowProbeServer(t, bad, 200*time.Millisecond)
+	srvBad := slowProbeServer(t, bad, 100*time.Millisecond) // 探针现在要做两次 GET，窗口相应放宽
 	defer srvBad.Close()
 
 	dir := workDir(t)

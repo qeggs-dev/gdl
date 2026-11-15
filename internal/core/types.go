@@ -92,8 +92,10 @@ type Options struct {
 	MaxPerTask          int           // 单任务并发上限（spec.Concurrency 为 0 时使用）
 	MaxPerLane          int           // 单通道并发上限
 	PieceSize           int64         // 默认片大小
+	Align               int64         // 片边界对齐粒度（-alg），0 = 不对齐
 	MinPieceSize        int64         // 尾部二分的最小片
 	ProbeSize           int64         // 探测时每通道读多少字节
+	SmallFile           int64         // 总长不超过它就单请求直下（-sft），0 = 关闭
 	ProbeTimeout        time.Duration // 单通道探测超时
 	BlockTimeout        time.Duration // 全部通道不可用多久之后判失败
 	StateDir            string        // 断点续传状态目录；空 = 不持久化
@@ -152,6 +154,7 @@ func DefaultOptions() Options {
 		PieceSize:           4 << 20,
 		MinPieceSize:        512 << 10,
 		ProbeSize:           64 << 10,
+		SmallFile:           256 << 10, // -sft 默认 256 KiB：再小就不值得分片
 		ProbeTimeout:        6 * time.Second,
 		BlockTimeout:        10 * time.Minute,
 		CooldownBase:        4 * time.Second,

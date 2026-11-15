@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +38,8 @@ type job struct {
 	start  time.Time
 	// stream 表示这是一条「长度未知」的顺序流（-seq + chunked）。
 	stream bool
+	// handoff 表示这条 job 用的是探针交接过来的连接（不重新发请求）。
+	handoff bool
 	// written 由工作 goroutine 原子累加，调度侧只读：用来在总长未知时报进度。
 	written atomic.Int64
 }
@@ -365,6 +369,13 @@ func (e *Engine) pumpTask(t *task) {
 
 	// 不支持 Range 的服务端：只能一条流从头跑到尾。
 	if t.noRange {
+		// 探针留下了现成连接就直接续读，不再发请求（小文件单请求的关键）。
+		if t.handoff != nil && len(t.inflight) == 0 {
+			h := t.handoff
+			t.handoff = nil
+			e.startHandoffJob(t, h)
+			return
+		}
 		if len(t.inflight) > 0 || len(t.pieces) == 0 {
 			return
 		}
@@ -425,6 +436,37 @@ func (e *Engine) startJob(t *task, ln *lane, p *piece) {
 	}()
 }
 
+// handoffStream 是一条"已经打开、已经读过开头一段"的响应。
+type handoffStream struct {
+	ln       *lane
+	body     io.ReadCloser
+	prefix   []byte
+	total    int64
+	complete bool // 探针已读完整份文件，无需再读
+}
+
+// startHandoffJob 把探针留下的连接直接当顺序流用：
+// 先把已经读到的前缀写到 offset 0，再从当前位置续读到 total。
+func (e *Engine) startHandoffJob(t *task, h *handoffStream) {
+	jctx, cancel := context.WithCancel(e.ctx)
+	p := newPiece(0, h.total)
+	j := &job{t: t, ln: h.ln, p: p, ctx: jctx, cancel: cancel, start: time.Now(), handoff: true}
+	t.inflight[j] = struct{}{}
+	h.ln.inflight++
+	if h.ln.host != nil {
+		h.ln.host.inflight++
+		e.hostLoad[h.ln.host.key]++
+	}
+	e.inflightTotal++
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		res := fetchFrom(jctx, h.ln, t.w, h.body, h.prefix, h.total, &e.wstat)
+		cancel()
+		e.send(&doneMsg{kind: donePiece, t: t, j: j, result: res})
+	}()
+}
+
 // ---------------------------------------------------------------- 结果处理
 
 func (e *Engine) handlePiece(m *doneMsg) {
@@ -449,6 +491,16 @@ func (e *Engine) handlePiece(m *doneMsg) {
 	// 这条通道在下载途中被抽样校验判定不可信：它写下的字节一律作废，
 	// 对应区间已从账本抹掉，会由可信通道重下。
 	if j.abort == abortRepair {
+		return
+	}
+
+	// 交接来的顺序流中途失败：已经写下的部分不可信，整份重来。
+	// （普通顺序流的片起点恒为 0，重发请求即可；交接的起止是 [0,total)，
+	//  若只回队剩余段会从非 0 偏移开始写，必须清账本重建。）
+	if j.handoff && m.result.err != nil {
+		t.rs = RangeSet{}
+		t.handoff = nil
+		t.buildPieces()
 		return
 	}
 
@@ -623,6 +675,7 @@ func (e *Engine) handlePrepare(m *doneMsg) {
 	//    对外快照仍能看到完整矩阵，UI 才好显示「3/5 通道可用」。
 	usable := 0
 	anyRange := false
+	var liars []*lane
 	for _, pr := range m.probes {
 		ln := pr.lane
 		switch {
@@ -645,14 +698,91 @@ func (e *Engine) handlePrepare(m *doneMsg) {
 				Kind: EvError, Task: t.id, Detail: ln.url + ": length differs from baseline, dropped",
 				ErrKind: ErrKindSize,
 			})
+		case pr.lying:
+			// 回 206、Content-Range 也对，但内容不随偏移变（或返回长度越界）：
+			// 只能线性读。先记下来，等整轮看完再决定留不留——
+			// 有诚实的源就把假的摘掉；全都是假的就留一条做单流下载。
+			liars = append(liars, ln)
+			e.publish(Event{
+				Kind: EvError, Task: t.id,
+				Detail: ln.url + ": range is not honoured, treated as a single-stream source",
+				ErrKind: ErrKindRange,
+			})
 		default:
 			usable++
+			ln.state = LaneHealthy
 			ln.speed = pr.speed
 			ln.probeTTFB = pr.ttfb
 			ln.cap = e.opts.MaxPerLane
 			if pr.rangeOK {
 				anyRange = true
 			}
+		}
+	}
+
+	// 流交接：本轮有通道回了 200、正文是整份文件 → 把这条连接留给顺序流，
+	// 不再重新发请求（这是"小文件单请求"的关键）。
+	if !anyRange {
+		for i := range m.probes {
+			if m.probes[i].handoff() {
+				h := m.probes[i]
+				t.handoff = &handoffStream{ln: h.lane, body: h.body, prefix: h.prefix, total: h.total, complete: h.complete}
+				h.lane.state = LaneHealthy
+				if h.lane.cap <= 0 {
+					h.lane.cap = e.opts.Budget.MaxPerHost
+				}
+				for j := range m.probes {
+					if j != i && m.probes[j].handoff() {
+						m.probes[j].body.Close()
+						m.probes[j].body = nil
+					}
+				}
+				break
+			}
+		}
+	}
+
+	// 服务端在响应头里给了摘要：用户没指定摘要时用它兜底校验。
+	// 写在 initTask 之前，因为校验目标在任务初始化时就定了。
+	if strings.TrimSpace(t.spec.SHA256) == "" {
+		for i := range m.probes {
+			if m.probes[i].hasDigest {
+				t.httpDigest, t.hasHTTPDigest = m.probes[i].digest, true
+				break
+			}
+		}
+	}
+
+	// 探针一次就把整份文件读完了（文件比探测窗口还小）：数据已经在手上，
+	// 直接落盘，一个额外请求都不用发。这与是否支持 Range 无关。
+	for i := range m.probes {
+		if !m.probes[i].complete {
+			continue
+		}
+		h := m.probes[i]
+		t.handoff = &handoffStream{ln: h.lane, prefix: h.prefix, total: h.total, complete: true}
+		t.noRange = true
+		t.pieceSize = h.total
+		h.lane.state = LaneHealthy
+		break
+	}
+
+	// 假分片源的处置：有诚实的源就全部摘掉；全是假的就留一条做线性下载。
+	if len(liars) > 0 {
+		if usable > 0 {
+			for _, ln := range liars {
+				ln.trip(now, true)
+			}
+		} else {
+			keep := liars[0]
+			keep.state = LaneHealthy
+			keep.speed = 0
+			keep.cap = e.opts.Budget.MaxPerHost
+			for _, ln := range liars[1:] {
+				ln.trip(now, true)
+			}
+			usable = 1
+			t.noRange = true
 		}
 	}
 	if usable == 0 {
@@ -699,6 +829,16 @@ func (e *Engine) initTask(t *task, ref int64) {
 		return
 	}
 	t.total = ref
+
+	// 小文件直下：总长不超过阈值时不分片，一个请求读完。
+	//
+	// 分片的收益来自并行，代价是"探测 + 每片一个请求"的往返。文件小到
+	// 一个请求就能在毫秒级读完时，多出来的往返反而更贵；而顺序流本来
+	// 就是从 0 连续读，结果完全一样。
+	if e.opts.SmallFile > 0 && !t.seq && t.total > 0 && t.total <= e.opts.SmallFile {
+		t.noRange = true
+		t.pieceSize = ref
+	}
 	if t.noRange {
 		t.pieceSize = ref
 	}
@@ -780,6 +920,18 @@ func (e *Engine) initTask(t *task, ref int64) {
 			e.failTaskKind(t, "copying a block from the local source failed: "+err.Error(), ErrKindDisk)
 			return
 		}
+		t.buildPieces()
+	}
+
+	// 探针已经把整份文件读下来了（文件比探测窗口还小）：直接落盘，
+	// 一个额外请求都不用发。这是"小文件单请求"真正生效的地方。
+	if h := t.handoff; h != nil && h.complete {
+		t.handoff = nil
+		if _, werr := t.w.WriteAt(h.prefix, 0); werr != nil {
+			e.failTaskKind(t, "writing the probed prefix failed: "+werr.Error(), ErrKindDisk)
+			return
+		}
+		t.rs.Add(0, int64(len(h.prefix)))
 		t.buildPieces()
 	}
 
@@ -1028,6 +1180,13 @@ func (e *Engine) startFromSeen(t *task) {
 	if !ok {
 		return
 	}
+	// 探针手上有一条现成连接（服务端无视 Range）：直接交出去，别再发一个请求。
+	// 快速启动路径也要走这条，否则 200 源会变成"探测 + 再拉一次"两个请求。
+	if ref.handoff() && !ref.complete && ref.total > 0 {
+		t.handoff = &handoffStream{ln: ref.lane, body: ref.body, prefix: ref.prefix, total: ref.total}
+		ref.lane.state = LaneHealthy
+		t.noRange = true
+	}
 	if ref.chunked {
 		// 没有 Content-Length：进入流式模式，总长收完才知道。
 		for _, pr := range t.probeSeen {
@@ -1056,6 +1215,10 @@ func (e *Engine) startFromSeen(t *task) {
 		pr.lane.probeTTFB = pr.ttfb
 		pr.lane.cap = e.opts.Budget.MaxPerHost
 	}
+	if ref.lying {
+		// 假分片：只能线性读，退化成单流。
+		t.noRange = true
+	}
 	ref.lane.state = LaneHealthy
 	ref.lane.speed = ref.speed
 	ref.lane.probeTTFB = ref.ttfb
@@ -1066,16 +1229,27 @@ func (e *Engine) startFromSeen(t *task) {
 }
 
 // probeAll 并行探测所有通道，每条约有 ProbeTimeout 的预算。
+//
+// 一旦某条通道判定"服务端不支持按区间取数"（回 200，或回 206 但内容是假的），
+// 整个任务就只能线性下载了——其余通道的探测再准也没有意义，所以立刻取消它们，
+// 省掉剩下的 RTT 和读流量。
 func (t *task) probeAll(ctx context.Context, opts Options) []probeResult {
 	out := make([]probeResult, len(t.lanes))
 	var wg sync.WaitGroup
+	allCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+
 	for i, ln := range t.lanes {
 		wg.Add(1)
 		go func(i int, ln *lane) {
 			defer wg.Done()
-			pctx, cancel := context.WithTimeout(ctx, opts.ProbeTimeout)
+			pctx, cancel := context.WithTimeout(allCtx, opts.ProbeTimeout)
 			defer cancel()
-			out[i] = probeLane(pctx, ln, opts.ProbeSize, opts.UserAgent, opts.Budget.Seq, opts.Headers)
+			out[i] = probeLane(pctx, ln, opts.ProbeSize, opts.UserAgent, opts.Budget.Seq, opts.Headers, true)
+			// 这条通道说了"不能按区间取"→ 其余探针没有存在价值了。
+			if out[i].err == nil && !out[i].rangeOK && out[i].total > 0 {
+				cancelAll()
+			}
 		}(i, ln)
 	}
 	wg.Wait()
@@ -1433,6 +1607,23 @@ func (e *Engine) checkBlocked(t *task, now time.Time) {
 		}
 		return
 	}
+	// 片还在，但没有任何一条通道还能接它——每条通道在这个片上的尝试次数都用尽了。
+	//
+	// 这不是"有活可干"：和"没有可用通道"是同一种处境，必须计入阻塞并最终失败。
+	// 之前漏了这一种，结果是任务永远停在那里：.part 停在某个大小、没有 tick、
+	// 也没有 completed/failed，账本上留着几段永远补不上的缺口。
+	if len(t.pieces) > 0 && len(t.inflight) == 0 && t.peekPiece(now) == nil {
+		if t.blockedAt.IsZero() {
+			t.blockedAt = now
+			return
+		}
+		if now.Sub(t.blockedAt) > e.opts.BlockTimeout {
+			e.failTaskKind(t, "no lane can take the remaining pieces: every lane exhausted its attempts on them",
+				ErrKindOther)
+		}
+		return
+	}
+
 	usable := 0
 	for _, ln := range t.lanes {
 		if ln.available(now) {
@@ -1534,6 +1725,7 @@ func (e *Engine) createTask(spec TaskSpec) (*task, error) {
 		state:      StatePending,
 		conc:       conc,
 		pieceSize:  ps,
+		align:      e.opts.Align,
 		finalPath:  finalPath,
 		tempPath:   tempPath,
 		inflight:   make(map[*job]struct{}),
@@ -1601,7 +1793,7 @@ func (e *Engine) createTask(spec TaskSpec) (*task, error) {
 				defer e.wg.Done()
 				pctx, cancel := context.WithTimeout(e.ctx, e.opts.ProbeTimeout)
 				defer cancel()
-				pr := probeLane(pctx, ln, e.opts.ProbeSize, e.opts.UserAgent, false, e.opts.Headers)
+				pr := probeLane(pctx, ln, e.opts.ProbeSize, e.opts.UserAgent, false, e.opts.Headers, true)
 				e.send(&doneMsg{kind: doneProbe, t: t, probe: pr})
 			}(ln)
 		}
@@ -1658,6 +1850,13 @@ func (e *Engine) handleProbe(m *doneMsg) {
 		}
 		primarySettled := len(t.lanes) == 0 || t.lanes[0].state != LaneProbing
 		if primarySettled || now.Sub(t.probeStart) > e.opts.FastStartGrace || t.probeLeft == 0 {
+			// 探针一次读完整份文件（比探测窗口还小）：把数据直接交给任务，
+			// 后面不用再发请求。快速启动路径也要认这种情况，否则小文件
+			// 依然会走"探测 + 再拉一次"。
+			if pr.complete && pr.total > 0 && t.handoff == nil {
+				t.handoff = &handoffStream{ln: pr.lane, prefix: pr.prefix, total: pr.total, complete: true}
+				t.noRange = true
+			}
 			e.startFromSeen(t)
 		}
 		return
@@ -1919,12 +2118,24 @@ func narrow(p *piece, written int64) *piece {
 }
 
 // requeueSplit 把二分后的两个半片排回队列；太小就整体重排，避免碎片。
+//
+// 分点必须落在 align 的整数倍上：-alg 的存在是因为**上游要求 Range 请求的起点对齐**，
+// 二分会产生新的请求，所以它也得守这条。吸附后两半若不足最小片，就放弃拆分——
+// 宁可整片下发，也不发一个违规请求或制造碎片。
 func (e *Engine) requeueSplit(t *task, p *piece) {
 	if p.size() < 2*e.opts.MinPieceSize {
 		t.requeue(p)
 		return
 	}
 	mid := p.start + p.size()/2
+	if align := t.align; align > 1 {
+		mid -= mid % align
+	}
+	if mid <= p.start || mid >= p.end ||
+		mid-p.start < e.opts.MinPieceSize || p.end-mid < e.opts.MinPieceSize {
+		t.requeue(p)
+		return
+	}
 	a := newPiece(p.start, mid)
 	b := newPiece(mid, p.end)
 	for k, v := range p.failed {

@@ -138,6 +138,15 @@ type task struct {
 	anchor          *lane // 抽样校验的参照通道
 	verifyInflight  int   // 还在跑的抽样校验数：未清零前不能收尾（稳定，不校验它自己写的片），抽样校验发现坏源时据此定点重下
 		probeLeft int
+	align     int64 // 片边界对齐粒度（-alg），0/1 表示不对齐
+
+	// httpDigest：服务端在响应头里给的摘要；用户没给摘要时用它校验。
+	httpDigest    Digest
+	hasHTTPDigest bool
+
+	// handoff：探针留下的一条现成连接（服务端不支持 Range 时），
+	// 顺序流直接续读它，省掉重新发请求的 RTT。
+	handoff *handoffStream
 	probeStart    time.Time // 快速启动的起点：用来给「首选 URL」留一段宽限
 	pendingTotal  int64     // 非首选通道先报的总长，等首选通道或宽限期到期再用
 	probeSeen    map[int]probeResult // 快速启动：已回报的探测结果，定总长时统一校验
@@ -162,6 +171,10 @@ func (t *task) bump() { t.rev++ }
 // digest 返回本任务的校验目标（算法 + 值）。解析失败时返回空 Digest，
 // 具体错误在 initTask 里已经报过，这里不再重复。
 func (t *task) digest() Digest {
+	// 用户没给摘要就用服务端给的（响应头里的），显式指定的永远优先。
+	if strings.TrimSpace(t.spec.SHA256) == "" && t.hasHTTPDigest {
+		return t.httpDigest
+	}
 	d, err := digestOf(t.spec.SHA256, t.spec.Algo)
 	if err != nil {
 		return Digest{}
@@ -218,15 +231,35 @@ func (t *task) frame() TaskFrame {
 
 // buildPieces 按「已落盘区间」和总长重建待下片列表。
 // 续传就是靠这一步把断点接上的，不需要额外的片索引文件。
+//
+// 片边界会对齐到 align 的整数倍（-alg）：片的**起点**取 align 的倍数，
+// 片长随之为 align 的整数倍。文件末尾那片除外——文件本身长度就不是整数倍，
+// 往里补零会把文件变大，所以末尾片保持实际长度。
 func (t *task) buildPieces() {
 	t.pieces = t.pieces[:0]
+	align := t.align
+	if align <= 0 {
+		align = 1
+	}
+	// 片长本身也要是整数倍，否则第二片起点就不是对齐点了。
+	size := t.pieceSize
+	if rem := size % align; rem != 0 {
+		size += align - rem
+	}
 	for _, gap := range t.rs.Gaps(t.total) {
-		for s := gap.Start; s < gap.End; s += t.pieceSize {
-			e := s + t.pieceSize
+		s := gap.Start
+		// 起点**向下**取整到对齐点：宁可重下缺口开头那几十字节，也不能发一个
+		// 起点不对齐的 Range（上游会直接拒）。重复写相同字节是幂等的。
+		if rem := s % align; rem != 0 {
+			s -= rem
+		}
+		for s < gap.End {
+			e := s + size
 			if e > gap.End {
 				e = gap.End
 			}
 			t.pieces = append(t.pieces, newPiece(s, e))
+			s = e
 		}
 	}
 }
@@ -319,6 +352,23 @@ func (t *task) removePiece(p *piece) {
 
 // requeue 把一个片放回待下队列（可能已经收窄过区间）。
 func (t *task) requeue(p *piece) {
+	if p.end <= p.start {
+		return
+	}
+	// 片起点统一吸附到对齐点：-alg 的存在是为了满足上游"Range 起点必须对齐"，
+	// 而 requeue 是回归队列的唯一入口——二分出来的半片、下载中断留下的剩余段
+	// （narrow 会从"已写到的位置"起算）都可能落在不对齐的位置。
+	//
+	// 向下吸附意味着重下开头几十字节；重复写相同字节是幂等的，代价远小于
+	// 发一个被上游拒绝的请求。
+	if align := t.align; align > 1 {
+		if rem := p.start % align; rem != 0 {
+			p.start -= rem
+			if p.start < 0 {
+				p.start = 0
+			}
+		}
+	}
 	if p.end <= p.start {
 		return
 	}
@@ -483,8 +533,10 @@ func (t *task) finish() error {
 			return cerr
 		}
 	}
-	if t.spec.SHA256 != "" {
-		if err := VerifyFile(t.tempPath, t.digest()); err != nil {
+	// 校验目标可能是用户给的摘要，也可能是服务端在响应头里给的——
+	// t.digest() 已经把两者合并成一个 Digest，这里只判断"有没有"。
+	if d := t.digest(); !d.IsZero() {
+		if err := VerifyFile(t.tempPath, d); err != nil {
 			return err
 		}
 	}

@@ -115,6 +115,9 @@ Other:
   -p string     proxy, repeatable; combined with URLs into lanes
   -c int        per-task concurrency (legacy knob)
   -s int        piece size in bytes (default 4MiB)
+  -alg size     align every Range request start to a multiple of this size;
+                accepts units and decimals (4K / 1M / 8M / 1.5M); default off.
+                bisect points snap to the same grid, and gaps are floored to it
   -o string     output file name (default: derived from URL)
   -d string     download directory (default .)
   -state dir    resume state directory (default <dir>/.gdl)
@@ -189,6 +192,9 @@ func getCmd(args []string) int {
 	dir := fs.String("d", ".", "download dir")
 	conc := fs.Int("c", 0, "per-task concurrency")
 	piece := fs.Int64("s", 4<<20, "piece size in bytes")
+	alignFlag := fs.String("alg", "", "align piece boundaries to a multiple of this size (e.g. 4K, 1M, 8M)")
+	sftFlag := fs.String("sft", "256K", "small-file threshold: at or below this size, download in one request (accepts K/M/G, decimals, 0 = off)")
+	fs.StringVar(alignFlag, "align", "", "alias of -alg")
 	sha := fs.String("sha256", "", "expected SHA256 digest")
 	vh := fs.String("vh", "", "hash algorithm: md5|sha1|sha256|sha512, or <algo>:<hex> to give both")
 	stateDir := fs.String("state", "", "resume state dir")
@@ -398,6 +404,22 @@ func getCmd(args []string) int {
 	opts := core.DefaultOptions()
 	opts.StateDir = sd
 	opts.Budget = b
+	if *sftFlag != "" {
+		v, serr := parseSize(*sftFlag)
+		if serr != nil {
+			term.errln("usage", "-sft: %v", serr)
+			return exitUsage
+		}
+		opts.SmallFile = v
+	}
+	if *alignFlag != "" {
+		v, aerr := parseSize(*alignFlag)
+		if aerr != nil {
+			term.errln("usage", "-alg: %v", aerr)
+			return exitUsage
+		}
+		opts.Align = v
+	}
 	opts.WarmupWindow = *dpw
 	opts.VerifySampleEvery = *vfs
 	opts.Preallocate = *sf

@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"math/rand"
 	"sync/atomic"
 	"fmt"
 	"io"
@@ -20,6 +22,9 @@ type probeResult struct {
 	lane    *lane
 	total   int64
 	rangeOK bool
+	// lying 表示对端回 206 也给了 Content-Range，但内容不随偏移变
+	// （两段不同偏移取到的字节完全相同）。这种源只能线性读。
+	lying bool
 	// chunked 表示对端没有给长度（Transfer-Encoding: chunked）。
 	// -seq 模式下这是合法的：边收边写，收完才知道多大。
 	chunked bool
@@ -27,17 +32,40 @@ type probeResult struct {
 	ttfb    time.Duration
 	err     error
 	fatal   bool
+
+	// 流交接用：判定"不能按片取"时把这条连接留着，交给调度器当顺序流用，
+	// 省掉重新发请求的那一个 RTT。只有 wantHandoff=true 的调用方会拿到它。
+	body   io.ReadCloser
+	prefix []byte // 探针已经读掉的开头字节，交给 job 先写进文件
+	// digest/hasDigest：服务端在响应头里给出的摘要（Content-Digest /
+	// Repr-Digest / Digest）。用户没给摘要时用它兜底校验。
+	digest    Digest
+	hasDigest bool
+	// complete 表示探针这一次就把整份文件读完了（文件比探测窗口还小），
+	// 连续读都不用，直接落盘即可。
+	complete bool
 }
+
+// handoff 表示这条探测结果带来了现成数据：要么一条可续读的连接，
+// 要么整份文件本身（complete）。
+func (r probeResult) handoff() bool { return r.body != nil || r.complete }
 
 // probeLane 读一小段前缀来测速并解析总长，读到的字节丢弃（不落盘）。
 //
 // noRange=true（-seq）时只发裸 GET、读完响应头就关掉：顺序流不需要
 // 测速也不需要 Range，探测的价值只剩「拿一个 Content-Length」，
 // 那就用最便宜的 1 个 RTT 拿到。
-func probeLane(ctx context.Context, ln *lane, size int64, ua string, noRange bool, hdr http.Header) probeResult {
+func probeLane(ctx context.Context, ln *lane, size int64, ua string, noRange bool, hdr http.Header, wantHandoff bool) probeResult {
 	res := probeResult{lane: ln}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ln.url, nil)
+	// 交接出去的那条连接**不能**挂在探测的超时 context 上：探测一结束
+	// 调用方就会 cancel，body 随即失效，交接等于白做（表现为"又发了一次请求"）。
+	// 所以要交接时用 WithoutCancel，终止靠 body.Close() 与引擎关闭。
+	reqCtx := ctx
+	if wantHandoff {
+		reqCtx = context.WithoutCancel(ctx)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, ln.url, nil)
 	if err != nil {
 		res.err = err
 		res.fatal = true
@@ -59,12 +87,23 @@ func probeLane(ctx context.Context, ln *lane, size int64, ua string, noRange boo
 		res.fatal = transportFatal(err)
 		return res
 	}
-	defer resp.Body.Close()
+	keepBody := false
+	// 只有 200 的正文是"整份文件"，才能交接给顺序流；
+	// 206 的正文只有请求的那一小段，续读没有意义。
+	wholeBody := false
+	defer func() {
+		if !keepBody {
+			resp.Body.Close()
+		}
+	}()
 	res.ttfb = time.Since(start)
+	if d, ok := digestFromHeader(resp.Header); ok {
+		res.digest, res.hasDigest = d, true
+	}
 
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
-		_, _, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		cs, ce, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
 		if !ok {
 			res.err = ErrBadRange
 			res.fatal = true
@@ -72,10 +111,24 @@ func probeLane(ctx context.Context, ln *lane, size int64, ua string, noRange boo
 		}
 		res.rangeOK = true
 		res.total = total
+		// 区间越界：要的是文件内的一段，返回的却越过了总长（或长度比区间还多）。
+		// 这种源同样不能按片并行——在比较内容之前就判掉。
+		if ce < cs || (total > 0 && ce >= total) ||
+			(resp.ContentLength > 0 && resp.ContentLength > ce-cs+1) {
+			res.rangeOK = false
+			res.lying = true
+			return res
+		}
 	case http.StatusOK:
 		// 服务端忽略了 Range。仍可用，但只能整条流下载，不参与切片。
 		res.rangeOK = false
 		res.total = resp.ContentLength
+		// 有些源在 200 上照样带 Content-Range：总长以它为准（Content-Length
+		// 可能被压缩或分块改写）。这同样是"能不能按片取"的判定依据。
+		if _, _, crTotal, ok := parseContentRange(resp.Header.Get("Content-Range")); ok && crTotal > 0 {
+			res.total = crTotal
+		}
+		wholeBody = true
 	default:
 		res.err = fmt.Errorf("HTTP %d", resp.StatusCode)
 		res.fatal = fatalStatus(resp.StatusCode)
@@ -93,12 +146,13 @@ func probeLane(ctx context.Context, ln *lane, size int64, ua string, noRange boo
 		return res
 	}
 
-	// 尽力读一小段来估算吞吐，读不到也不影响结论。
+	// 尽力读一小段来估算吞吐；顺便把这几万字节留着做"假分片"检测。
 	var got int64
 	buf := make([]byte, 32<<10)
 	deadline := time.Now().Add(2 * time.Second)
 	first := true
 	var firstAt time.Duration
+	sample := make([]byte, 0, size)
 	for got < size && time.Now().Before(deadline) {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
@@ -107,6 +161,10 @@ func probeLane(ctx context.Context, ln *lane, size int64, ua string, noRange boo
 				first = false
 			}
 			got += int64(n)
+			// 必须把**读到的全部**字节收进样本：Read 可能一次多读几十 KB，
+			// 只留到 size 为止的话，多出来的那部分既没进样本也没进文件，
+			// 交接后整段就少了一截（表现为 unexpected EOF）。
+			sample = append(sample, buf[:n]...)
 		}
 		if rerr != nil {
 			break
@@ -121,6 +179,49 @@ func probeLane(ctx context.Context, ln *lane, size int64, ua string, noRange boo
 	}
 	if res.total <= 0 && resp.ContentLength > 0 {
 		res.total = resp.ContentLength
+	}
+
+	// 假分片检测：换一个偏移再要一次同样多的字节，比对内容。
+	//
+	// 只看状态码是不够的——有些镜像会老老实实回 206、Content-Range 也照抄请求的区间，
+	// 但**内容永远是文件开头那一截**。这种源按片并行下会拼出一个错文件，
+	// 而且直到最后的 SHA256 才暴露。两段内容完全相同 → 判定它没有真正按区间给数据，
+	// 退化成单流线性下载（线性读从 0 连续读，仍然是正确的）。
+	//
+	// 代价是每次探测多一个 RTT；误判风险是"文件里恰好有两段完全相同的字节"，
+	// 那种情况下退化成线性只是慢了，结果仍然正确。
+	if res.rangeOK && res.total > size*2 && len(sample) == int(size) {
+		// 第二条探针取**随机位置**：固定取中点会被"只对中点特判"的源骗过，
+		// 也让"文件里恰好有两段相同字节"的巧合更难命中。
+		// 区间留出首尾各一个 size，保证落在文件内。
+		off := size
+		if span := res.total - 2*size; span > 0 {
+			off = size + rand.Int63n(span)
+		}
+		pr, err := fetchPeek(ctx, ln, off, off+size, ua, hdr)
+		switch {
+		case err != nil:
+			// 第一个请求通了、第二个没通：说明它只能从 0 老实吐数据，
+			// 按片取不可靠，同样退化成线性下载。
+			res.rangeOK = false
+			res.lying = true
+		case int64(len(pr)) == size && bytes.Equal(sample, pr):
+			res.rangeOK = false
+			res.lying = true
+		}
+	}
+	// 文件比探测窗口还小：样本本身就是整份文件，一个请求都不用再发。
+	if res.rangeOK && res.total > 0 && int64(len(sample)) >= res.total {
+		res.complete = true
+		res.prefix = sample[:res.total]
+	}
+	if wantHandoff && wholeBody && res.total > 0 && len(sample) > 0 {
+		res.body = resp.Body
+		// 把这条连接连同已读的开头字节交出去：调用方接着读到 EOF 即可，
+		// 不用再发一个请求。
+
+		res.prefix = sample
+		keepBody = true
 	}
 	return res
 }
