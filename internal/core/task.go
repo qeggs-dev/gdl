@@ -533,6 +533,22 @@ func (t *task) finish() error {
 			return cerr
 		}
 	}
+	// 硬检查：磁盘上的长度必须正好等于总长。
+	//
+	// 账本说"全覆盖"不等于文件没问题——写入路径出错、外部截断、或
+	// 预分配后没写满，都会留下长度不符的 .part。改名之前直接看磁盘，
+	// 宁可报错也不产出一个"大小对、内容错"的文件。
+	if t.total > 0 {
+		fi, err := os.Stat(t.tempPath)
+		if err != nil {
+			return err
+		}
+		if fi.Size() != t.total {
+			return fmt.Errorf("%w: %s is %d bytes, expected %d",
+				ErrSizeChanged, t.tempPath, fi.Size(), t.total)
+		}
+	}
+
 	// 校验目标可能是用户给的摘要，也可能是服务端在响应头里给的——
 	// t.digest() 已经把两者合并成一个 Digest，这里只判断"有没有"。
 	if d := t.digest(); !d.IsZero() {

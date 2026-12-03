@@ -593,6 +593,10 @@ func trackAll(ctx context.Context, eng *core.Engine, ids []core.TaskID) error {
 			}
 			frames[ev.Task] = ev.Frame
 			switch ev.Kind {
+			case core.EvMeta:
+				// 总长确定了就打一行：机器模式下没有进度条，若全程只有
+				// 开头那两行横幅，会让人以为进程卡住了。
+				term.line("task %d: %d bytes to fetch", ev.Task, ev.Frame.Total)
 			case core.EvCompleted:
 				done++
 				term.line("task %d completed: %d bytes", ev.Task, ev.Frame.Completed)
