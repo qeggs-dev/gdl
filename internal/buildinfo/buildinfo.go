@@ -11,7 +11,13 @@ import (
 )
 
 // Version 是发行版本号。改动发布口径时同步这里。
-const Version = "0.1.0-dev"
+const Version = "0.2.0"
+
+// Features 是能力清单：用逗号分隔的稳定标识，供外部程序判断
+// "这个二进制支持哪些特性"，不必去猜版本号或试运行命令。
+//
+// 新增能力时往后追加，不要改名或删除已有的词——它对外是契约。
+const Features = "ne,ppw,ws-inbound,server-digest,align,sft"
 
 // Info 是 `-v` 的完整内容。
 type Info struct {
@@ -20,6 +26,7 @@ type Info struct {
 	Notes    []string // 该变体的关键差异
 	Go       string
 	Platform string
+	Features string
 }
 
 // Get 汇总当前二进制的构建信息。
@@ -32,6 +39,7 @@ func Get() Info {
 		Notes:    variantNotes,
 		Go:       runtime.Version(),
 		Platform: fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+		Features: Features,
 	}
 }
 
@@ -44,5 +52,6 @@ func (i Info) String() string {
 	}
 	s += fmt.Sprintf("  Go      %s\n", i.Go)
 	s += fmt.Sprintf("  OS/Arch %s\n", i.Platform)
+	s += fmt.Sprintf("  Features %s\n", i.Features)
 	return s
 }

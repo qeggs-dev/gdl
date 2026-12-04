@@ -170,6 +170,26 @@ addUri       → gid=0000000000000002
 边界：`aria2.addTorrent` / `addMetalink` / BT 相关方法**没有实现**（不是 BT 客户端，也不打算是）。
 `Version` 报的是 `1.36.0` 而不是 `gdl`，因为前端按版本号做能力判断——这是兼容伪装，不是我们的真实版本。
 
+## `-v` 的能力清单（给外部程序用）
+
+`-v` 最后一行是**稳定的能力标识**，外部程序据此判断"这个二进制支持什么"，
+不要去猜版本号、也不必试跑命令：
+
+```
+$ gdl -v
+  Features ne,ppw,ws-inbound,server-digest,align,sft
+```
+
+| 标识 | 含义 |
+|---|---|
+| `ne` | `-ne` / `-dm` / `--no-exit` / `--daemon` 常驻模式 |
+| `ppw` | WebSocket 事件上报 |
+| `ws-inbound` | WS 上可接收服务端下发的任务包 |
+| `server-digest` | 采纳响应头摘要（RFC 9530 / RFC 3230） |
+| `align` | `-alg` 片边界对齐 |
+| `sft` | `-sft` 小文件单请求 |
+
+新增能力往后追加；**已有标识不改名、不删除**——它对外是契约。
 ## 常驻 daemon（`daemon`）
 
 `get` 是一次性的；`daemon` 挂在那里不走，任务下完也不退出，外部随时能加任务、查状态、控制。
@@ -213,7 +233,7 @@ aria2 RPC: http://127.0.0.1:6800/jsonrpc
 
 ```
 $ gdl -v                      # 纯 Go（零 cgo）
-gdl 0.1.0-dev
+gdl 0.2.0
   构建    纯 Go（零 cgo）
           mmap：不可用（要 -mp 真映射，需要用 -tags dlplat 且 CGO_ENABLED=1 构建）
           预分配：Windows 走 syscall 直调，Linux 走 syscall.Fallocate
@@ -222,7 +242,7 @@ gdl 0.1.0-dev
   平台    windows/amd64
 
 $ gdl-cgo -v                  # -tags dlplat
-gdl 0.1.0-dev
+gdl 0.2.0
   构建    cgo + C 平台层（-tags dlplat）
           mmap：可用（映射基址只存在 C 结构体里，Go 侧不做 uintptr 往返）
           预分配：Linux 走 fallocate(FALLOC_FL_KEEP_SIZE)，Windows 走 FileAllocationInfo
