@@ -244,6 +244,59 @@ dns / tls / protocol / status / timeout / range / size / hash / disk / other
 3. **关停时刷最后一批**：`Close()` 会先 flush 再退出。
 
 
+## 常驻模式与 WS 动态下发任务
+
+### 常驻：`-ne` / `-dm` / `--no-exit` / `--daemon`
+
+四个写法等价，作用相同：**任务全部完成后不退出**，继续等待新任务，直到被 Ctrl+C 中断。
+
+```powershell
+# 纯监听：不给任何初始任务，只等对端下发
+gdl get -ne -pp http://127.0.0.1:9000 -ppw -d D:\dl
+
+# 也可以先给任务，跑完后继续挂着
+gdl get -ne -pp http://127.0.0.1:9000 -ppw -d D:\dl <URL>
+```
+
+- 空转时会打印一行 `idle: all tasks finished, waiting for new ones (Ctrl+C to exit)`；
+- 新任务是经 **WS 下发** 或 **本地控制端点**（`gdl list/pause/resume/cancel` 那一套）加入的；
+- `--daemon` 与 `daemon` 子命令不是一回事：前者让当前 `get` 会话不退出，后者是常驻服务进程并暴露 aria2 RPC。
+
+### WS 下发任务的报文
+
+服务端在 `<base>/events` 建立 WebSocket 之后，可以随时下发**文本帧**。三种形态都接受：
+
+```json
+{"type":"add","tasks":[{"urls":["https://a/x.zip"],"out":"x.zip"}]}
+{"tasks":[{"url":"https://a/x.zip"}]}
+[{"urls":["https://a/x.zip","https://b/x.zip"]}]
+```
+
+单任务简写也认：
+
+```json
+{"url":"https://a/x.zip","out":"x.zip"}
+```
+
+`tasks[]` 里每个对象的字段与 `-t` 任务列表完全相同：
+`url` / `urls` / `proxies` / `dir` / `out` / `sha256` / `concurrency` / `pieceSize`。
+
+**优先级**：条目里的字段 > 命令行给的默认值（`-d`、`-o`、`-sha256`、`-s`、`-c`、`-p`）。
+
+收到之后的输出：
+
+```
+task 1 added by remote
+task 1 adopted (already running)      # 若任务抢在监听器就绪之前已开始
+task 1: 2097152 bytes to fetch
+task 1 completed: 2097152 bytes
+```
+
+**不接受的报文**：未知 `type`（目前只认 `add`）、`tasks` 不是数组、非法 JSON，
+都会在 stderr 输出 `error: other: inbound packet rejected: ...` 并忽略该帧，不影响已连接。
+
+**连接策略**：启用入站（`-ne` + `-ppw`）时，进程启动就主动建立 WS 连接，
+不等第一条事件——否则空载时没有可上报的事件，对端也无从下发。
 ## 索引与定点重下（`-idx` / `-es` / `-rty` / `-lst`）（`-idx <路径>` 改位置，`-idx off` 关闭），
 记录**每个区间是谁下的**，以及各源的写入量、成功/失败次数、速度与 0~1 的综合评分。
 

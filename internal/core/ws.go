@@ -32,6 +32,9 @@ type wsConn struct {
 	done chan struct{}
 	once sync.Once
 
+	// onText 处理入站文本帧（服务端 → 本端）。为 nil 时忽略。
+	onText func([]byte)
+
 	// lastRecv 是最近一次收到任何帧的时刻（纳秒）。
 	// 保活判定用它而不是「收到 pong」，因为服务端也可能推数据帧——
 	// 任何入站流量都证明连接还活着。
@@ -227,6 +230,11 @@ func (w *wsConn) readLoop() {
 			return
 		case 0x9: // ping → pong
 			_ = w.writeFrame(0xA, payload)
+		case 0x1: // 文本帧：交给上层（用于动态下发新任务）
+			if h := w.onText; h != nil && len(payload) > 0 {
+				// 单独跑：处理器里可能要等调度循环，不能挡住读循环。
+				go h(payload)
+			}
 		}
 	}
 }

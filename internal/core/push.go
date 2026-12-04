@@ -170,9 +170,29 @@ type wsSink struct {
 	ping    time.Duration // -wsp：ping 间隔；0 表示不做保活
 	wait    time.Duration // -wspt：等待回应的窗口；0 表示等于 ping 间隔
 	hdr     http.Header   // -ppa：上报鉴权头
+	// inbound 处理服务端下发的文本帧（动态提交新任务）。
+	inbound func([]byte)
 	mu   sync.Mutex
 	conn *wsConn
 	ka   chan struct{}
+}
+
+// connect 主动建立连接（不等第一条事件）。入站任务需要它：
+// 没有任务可上报时，订阅方也得能先连上，否则服务端无从下发。
+func (s *wsSink) connect(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn != nil {
+		return nil
+	}
+	c, err := dialWS(s.url, s.timeout, s.hdr)
+	if err != nil {
+		return err
+	}
+	c.onText = s.inbound
+	s.conn = c
+	s.startKeepaliveLocked(c)
+	return nil
 }
 
 func (s *wsSink) Send(ctx context.Context, payload []byte) error {
@@ -184,6 +204,7 @@ func (s *wsSink) Send(ctx context.Context, payload []byte) error {
 		if err != nil {
 			return err
 		}
+		c.onText = s.inbound
 		s.conn = c
 		s.startKeepaliveLocked(c)
 	}
@@ -331,7 +352,9 @@ const (
 	pushBackoffMax  = 5 * time.Second
 )
 
-func newPusher(base, ua string, interval time.Duration, mode PushMode, wsPing, wsPingWait time.Duration, pushHdr http.Header) (*pusher, error) {
+// newPusher 创建上报器。inbound 非 nil 时，WS 模式下服务端下发的文本帧
+// 会交给它处理（用于动态提交新任务）；其它模式下该参数无效果。
+func newPusher(base, ua string, interval time.Duration, mode PushMode, wsPing, wsPingWait time.Duration, pushHdr http.Header, inbound func([]byte)) (*pusher, error) {
 	base = strings.TrimSpace(base)
 	if base == "" {
 		return nil, nil
@@ -361,7 +384,7 @@ func newPusher(base, ua string, interval time.Duration, mode PushMode, wsPing, w
 		} else {
 			wsURL = "ws://" + endpoint[len("http://"):]
 		}
-		p.sink = &wsSink{url: wsURL, timeout: 10 * time.Second, ping: wsPing, wait: wsPingWait, hdr: pushHdr}
+		p.sink = &wsSink{url: wsURL, timeout: 10 * time.Second, ping: wsPing, wait: wsPingWait, hdr: pushHdr, inbound: inbound}
 	case PushStream:
 		tr := &http.Transport{
 			MaxIdleConns:        4,
@@ -393,6 +416,17 @@ func newPusher(base, ua string, interval time.Duration, mode PushMode, wsPing, w
 }
 
 // enqueue 由调度 goroutine 调用，必须极短且不阻塞。
+// Connect 主动建立上行连接（仅 WS 模式有效）。用于 -ne 的纯监听场景。
+func (p *pusher) Connect(ctx context.Context) error {
+	if p == nil || p.mode != PushWebSocket {
+		return nil
+	}
+	if s, ok := p.sink.(*wsSink); ok {
+		return s.connect(ctx)
+	}
+	return nil
+}
+
 func (p *pusher) enqueue(ev Event) {
 	if p == nil {
 		return

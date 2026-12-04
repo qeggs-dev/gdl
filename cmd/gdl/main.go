@@ -211,6 +211,11 @@ func getCmd(args []string) int {
 	vf := fs.Bool("vf", false, "require sha256 verification on every task")
 	fs.BoolVar(&progressFlag, "progress", false, "show single-line live progress (TTY only)")
 	fs.BoolVar(&progressFlag, "prog", false, "alias of --progress")
+	// 不退出：任务下完之后保持运行，等待新任务（WS 下发或本地控制端点）。
+	noExit := fs.Bool("ne", false, "keep running after all tasks finish; new tasks can arrive over WebSocket (-ppw) or the control endpoint")
+	fs.BoolVar(noExit, "dm", false, "alias of -ne")
+	fs.BoolVar(noExit, "no-exit", false, "alias of -ne")
+	fs.BoolVar(noExit, "daemon", false, "alias of -ne (unlike the daemon subcommand, this keeps the current get session alive)")
 	rpc := fs.String("rpc", "", "expose aria2 JSON-RPC on this address (e.g. 127.0.0.1:6800, for AriaNg and similar frontends)")
 	rpcSecret := fs.String("rpc-secret", "", "token for aria2 RPC; empty = no auth")
 	vfs := fs.Int("vfs", 0, "sample verification: every N pieces, compare one span against another lane; 0 = off")
@@ -349,6 +354,12 @@ func getCmd(args []string) int {
 	}
 
 	// 收集任务
+	// 收集任务。命令行选项作为默认值，任务条目里的同名字段优先。
+	def := specDefaults{
+		dir: *dir, out: *out, sha: digest.Hex, algo: digest.Algo,
+		piece: *piece, conc: *conc, copyTo: *cpy, index: *idx,
+		exclude: es, redo: *rty, proxies: proxies,
+	}
 	var specs []core.TaskSpec
 	if *taskFile != "" {
 		items, err := loadTasks(*taskFile)
@@ -357,45 +368,19 @@ func getCmd(args []string) int {
 			return 2
 		}
 		for _, it := range items {
-			us := it.urls()
-			if len(us) == 0 {
+			if len(it.urls()) == 0 {
 				continue
 			}
-			specs = append(specs, core.TaskSpec{
-				CopyTo:       *cpy,
-				IndexPath:    *idx,
-				ExcludeURLs:  es,
-				RedoExcluded: *rty,
-				URLs:         us,
-				Proxies:      it.Proxies,
-				Dir:          firstNonEmpty(it.Dir, *dir),
-				Out:          firstNonEmpty(it.Out, *out),
-				SHA256:       firstNonEmpty(it.SHA256, digest.Hex),
-				Algo:         digest.Algo,
-				Concurrency:  pickInt(it.Conc, *conc),
-				PieceSize:    firstNonZero(it.Piece, *piece),
-			})
+			specs = append(specs, def.specFrom(it))
 		}
 	} else if urls := fs.Args(); len(urls) > 0 {
-		specs = append(specs, core.TaskSpec{
-			CopyTo:       *cpy,
-			IndexPath:    *idx,
-			ExcludeURLs:  es,
-			RedoExcluded: *rty,
-			URLs:         urls,
-			Proxies:      proxies,
-			Dir:          *dir,
-			Out:          *out,
-			SHA256:       digest.Hex,
-			Algo:         digest.Algo,
-			Concurrency:  *conc,
-			PieceSize:    *piece,
-		})
+		specs = append(specs, def.specFrom(taskJSON{URLs: urls}))
 	}
-	if len(specs) == 0 {
+	if len(specs) == 0 && !*noExit {
 		term.errln("usage", "no tasks: give a URL or use -t to name a task list")
 		return 2
 	}
+	// -ne 允许零初始任务：纯监听，等 WS 或控制端点下发。
 
 	sd := *stateDir
 	if sd == "" {
@@ -452,7 +437,35 @@ func getCmd(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	eng := core.New(opts)
+	// 入站任务：WS 模式下服务端可以推新任务包进来（-ne 时进程不退）。
+	// 用变量接住 engine，闭包在真正调用时才解引用。
+	var eng *core.Engine
+	if pushMode == core.PushWebSocket {
+		opts.Inbound = func(payload []byte) {
+			if eng == nil {
+				return
+			}
+			items, perr := parseInbound(payload)
+			if perr != nil {
+				term.errln("other", "inbound packet rejected: %v", perr)
+				return
+			}
+			for _, it := range items {
+				if len(it.urls()) == 0 {
+					term.errln("usage", "inbound task has no URL")
+					continue
+				}
+				id, aerr := eng.AddTask(def.specFrom(it))
+				if aerr != nil {
+					term.errln("other", "inbound task rejected: %v", aerr)
+					continue
+				}
+				term.line("task %d added by remote", id)
+			}
+		}
+	}
+
+	eng = core.New(opts)
 	eng.Start(ctx)
 	defer eng.Close()
 
@@ -499,7 +512,7 @@ func getCmd(args []string) int {
 	fmt.Printf("mode %s: %d task(s), global cap %d conns, per-host cap %d conns, %d-%d host(s) per resource\n",
 		mode, len(ids), b.MaxConns, b.MaxPerHost, b.MinHostsPerRes, b.MaxHostsPerRes)
 
-	runErr := trackAll(ctx, eng, ids)
+	runErr := trackAll(ctx, eng, ids, *noExit)
 	switch {
 	case errors.Is(runErr, errInterrupted):
 		term.line("paused; rerun the same command to resume (-seq excepted)")
@@ -536,7 +549,11 @@ func firstNonZero(a, b int64) int64 {
 //
 // 默认是机器模式：只在状态变化时打一行（开始 / 完成 / 失败），不打进度。
 // 给了 --progress 且 stdout 是终端时，才改成单行刷新。
-func trackAll(ctx context.Context, eng *core.Engine, ids []core.TaskID) error {
+// trackAll 跟踪任务直到结束。
+//
+// noExit=true 时不会在任务全部完成时返回：它继续等新任务（WS 下发或本地控制端点
+// 加入的），直到被 Ctrl+C 中断。这正是 -ne / -dm / --no-exit / --daemon 的语义。
+func trackAll(ctx context.Context, eng *core.Engine, ids []core.TaskID, noExit bool) error {
 	mine := make(map[core.TaskID]bool, len(ids))
 	for _, id := range ids {
 		mine[id] = true
@@ -549,27 +566,56 @@ func trackAll(ctx context.Context, eng *core.Engine, ids []core.TaskID) error {
 	defer cancel()
 
 	frames := make(map[core.TaskID]core.TaskFrame, len(ids))
-	done, failed := 0, 0
+	pending := make(map[core.TaskID]bool, len(ids))
+	for _, id := range ids {
+		pending[id] = true
+	}
+	failed := 0
+	idle := false
 	var worst core.ErrorKind // 最严重（数值最大）的失败类别，用来折算退出码
 	for _, f := range snap.Tasks {
-		if mine[f.ID] {
-			frames[f.ID] = f
-			switch f.State {
-			case core.StateComplete:
-				done++
-			case core.StateFailed:
-				failed++
+		// noExit 下，快照里已经存在、但不在初始 ids 里的任务也要接管：
+		// 远程推送可能抢在 Attach 之前到达，那种任务属于本次会话。
+		if !mine[f.ID] {
+			if !noExit {
+				continue
 			}
+			switch f.State {
+			case core.StateActive, core.StatePending, core.StatePaused:
+				mine[f.ID] = true
+				pending[f.ID] = true
+				frames[f.ID] = f
+				term.line("task %d adopted (already running)", f.ID)
+				continue
+			}
+			continue
+		}
+		frames[f.ID] = f
+		switch f.State {
+		case core.StateComplete:
+			delete(pending, f.ID)
+		case core.StateFailed:
+			delete(pending, f.ID)
+			failed++
 		}
 	}
 	if term.progress {
-		render(frames, len(ids), done+failed)
+		render(frames, len(mine), len(mine)-len(pending))
 	}
 
-	for done+failed < len(ids) {
+	for {
+		if len(pending) == 0 {
+			if !noExit {
+				break
+			}
+			if !idle {
+				idle = true
+				term.line("idle: all tasks finished, waiting for new ones (Ctrl+C to exit)")
+			}
+		}
 		select {
 		case <-ctx.Done():
-			for _, id := range ids {
+			for id := range pending {
 				_ = eng.Pause(id)
 			}
 			return errInterrupted
@@ -584,7 +630,19 @@ func trackAll(ctx context.Context, eng *core.Engine, ids []core.TaskID) error {
 					}
 				}
 				if term.progress {
-					render(frames, len(ids), done+failed)
+					render(frames, len(mine), len(mine)-len(pending))
+				}
+				continue
+			}
+			switch ev.Kind {
+			case core.EvAdded:
+				// noExit 下把后来加入的任务（WS / 控制端点）也纳入跟踪。
+				if noExit && !mine[ev.Task] {
+					mine[ev.Task] = true
+					pending[ev.Task] = true
+					idle = false
+					frames[ev.Task] = ev.Frame
+					term.line("task %d added, tracking", ev.Task)
 				}
 				continue
 			}
@@ -598,9 +656,10 @@ func trackAll(ctx context.Context, eng *core.Engine, ids []core.TaskID) error {
 				// 开头那两行横幅，会让人以为进程卡住了。
 				term.line("task %d: %d bytes to fetch", ev.Task, ev.Frame.Total)
 			case core.EvCompleted:
-				done++
+				delete(pending, ev.Task)
 				term.line("task %d completed: %d bytes", ev.Task, ev.Frame.Completed)
 			case core.EvFailed:
+				delete(pending, ev.Task)
 				failed++
 				if ev.ErrKind > worst {
 					worst = ev.ErrKind

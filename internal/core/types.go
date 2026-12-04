@@ -140,6 +140,10 @@ type Options struct {
 	WarmupWindow time.Duration
 	// PushHeaders 是 -ppa：附加上报请求的头（鉴权用），与下载头的 -hds 分开。
 	PushHeaders http.Header
+
+	// Inbound 处理服务端经 WS 下发的文本帧（动态提交新任务）。
+	// 只在 PushMode 为 WebSocket 且非 nil 时生效；回调在独立 goroutine 里执行。
+	Inbound func(payload []byte)
 	// Headers 是 -hds：附加到每个下载请求的请求头（保留头不允许覆盖）。
 	Headers http.Header
 }

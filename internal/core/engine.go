@@ -140,7 +140,7 @@ func New(opts Options) *Engine {
 	if opts.StateDir != "" {
 		e.resume = loadState(opts.StateDir)
 	}
-	if p, err := newPusher(opts.PushURL, opts.UserAgent, opts.PushInterval, opts.PushMode, opts.WSPingInterval, opts.WSPingWait, opts.PushHeaders); err == nil {
+	if p, err := newPusher(opts.PushURL, opts.UserAgent, opts.PushInterval, opts.PushMode, opts.WSPingInterval, opts.WSPingWait, opts.PushHeaders, opts.Inbound); err == nil {
 		e.push = p
 	}
 	return e
@@ -209,6 +209,10 @@ func withDefaults(o Options) Options {
 
 // Start 启动调度循环。
 func (e *Engine) Start(ctx context.Context) {
+	if e.push != nil {
+		// 需要接收入站任务的场景：启动就把连接建上，不等第一条事件。
+		_ = e.push.Connect(ctx)
+	}
 	e.ctx, e.cancel = context.WithCancel(ctx)
 	if e.opts.StateDir != "" {
 		e.wg.Add(1)

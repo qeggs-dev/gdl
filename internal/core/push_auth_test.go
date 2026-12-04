@@ -53,7 +53,7 @@ func TestPushAuthHeaderBatch(t *testing.T) {
 	defer srv.Close()
 
 	p, err := newPusher(srv.URL, "ua", time.Second, PushBatch, 0, 0,
-		http.Header{"Authorization": []string{"Bearer token-1"}})
+		http.Header{"Authorization": []string{"Bearer token-1"}}, nil)
 	if err != nil || p == nil {
 		t.Fatalf("newPusher: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestPushBackoff(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p, err := newPusher(srv.URL, "ua", 10*time.Millisecond, PushBatch, 0, 0, nil)
+	p, err := newPusher(srv.URL, "ua", 10*time.Millisecond, PushBatch, 0, 0, nil, nil)
 	if err != nil || p == nil {
 		t.Fatalf("newPusher: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestPushBackoffResets(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p, _ := newPusher(srv.URL, "ua", 10*time.Millisecond, PushBatch, 0, 0, nil)
+	p, _ := newPusher(srv.URL, "ua", 10*time.Millisecond, PushBatch, 0, 0, nil, nil)
 	for i := 0; i < 3; i++ {
 		p.enqueue(Event{Kind: EvAdded, Task: 1})
 		p.flush(false)
